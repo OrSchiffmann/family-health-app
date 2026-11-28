@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { createClient } from '@/lib/supabase/client'
+import { createClient, getCurrentUser } from '@/lib/supabase/client'
 import type { Member } from '@/types'
-import { fetchLogRows } from '@/lib/logs'
+import { fetchLogsWithSummary } from '@/lib/logs'
 
 const MILESTONES = [
   { count: 5, emoji: '🌱', name: 'מתחילים', color: '#84CC16' },
@@ -25,7 +25,7 @@ export default function AchievementsPage() {
 
   useEffect(() => {
     ;(async () => {
-      const { data: { user } } = await supabase.auth.getUser()
+      const user = await getCurrentUser(supabase)
       if (!user) return
       const { data: fu } = await supabase.from('family_users').select('family_id').eq('user_id', user.id).limit(1).single()
       if (!fu) return
@@ -42,16 +42,16 @@ export default function AchievementsPage() {
       })))
 
       const taskIds = (tasksData ?? []).map((t: any) => t.id)
-      // Lifetime totals with no date filter — must page, or badges are computed
-      // from an arbitrary 1000-row subset
-      const logsData = await fetchLogRows(supabase, taskIds, {
-        columns: 'id, logged_at, member_id, completed, duration_minutes, duration_seconds',
+      // Lifetime totals with no date filter. Older days come from the nightly
+      // per-day summary, so this doesn't read every log ever recorded.
+      const logsData = await fetchLogsWithSummary(supabase, taskIds, {
+        columns: 'id, task_id, logged_at, member_id, completed, duration_minutes, duration_seconds',
       })
 
       const tally: Record<string, number> = {}
       for (const l of logsData) {
-        const counts_ = l.completed || (l.duration_minutes ?? 0) > 0 || (l.duration_seconds ?? 0) > 0
-        if (counts_) tally[l.member_id] = (tally[l.member_id] ?? 0) + 1
+        const counts_ = l.completed || (l.durationMinutes ?? 0) > 0 || (l.durationSeconds ?? 0) > 0
+        if (counts_) tally[l.memberId] = (tally[l.memberId] ?? 0) + 1
       }
       setCounts(tally)
       setLoading(false)
