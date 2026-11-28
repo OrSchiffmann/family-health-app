@@ -7,15 +7,17 @@ export function createClient() {
   )
 }
 
-/** The signed-in user's id, without a round trip to the Auth server.
- *  `getUser()` always hits the network; `getClaims()` verifies the session JWT
- *  locally (falling back to the network only for legacy symmetric keys). The
- *  proxy has already authenticated the request, and RLS enforces access on
- *  every query, so a locally verified id is all these pages need. */
+/** The signed-in user's id, read from the local session — no network.
+ *  `getUser()` always calls the Auth server, and `getClaims()` first downloads
+ *  the project's signing keys (JWKS) on every page load, which measured ~1s
+ *  before any query could start. In the browser the id only selects what to
+ *  query: the proxy has already authenticated the request, and RLS checks the
+ *  session token on every query, so verifying it here adds nothing.
+ *  (An expired session is refreshed by getSession() as needed.) */
 export async function getCurrentUser(
   supabase: ReturnType<typeof createClient>,
 ): Promise<{ id: string } | null> {
-  const { data } = await supabase.auth.getClaims()
-  const sub = data?.claims?.sub
-  return sub ? { id: sub } : null
+  const { data } = await supabase.auth.getSession()
+  const id = data?.session?.user?.id
+  return id ? { id } : null
 }
