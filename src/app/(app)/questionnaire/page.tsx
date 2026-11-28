@@ -4,6 +4,10 @@ import { useState, useEffect, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import { getFamilyContext } from '@/lib/familyContext'
+import { readCache, writeCache } from '@/lib/cache'
+import {
+  loadQuestionnaireSnapshot, QUESTIONNAIRE_CACHE_KEY, QUESTIONNAIRE_PERSIST, type QuestionnaireSnapshot,
+} from '@/lib/screenData'
 import type { Member } from '@/types'
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -87,21 +91,23 @@ export default function QuestionnairePage() {
   const [addedCount, setAddedCount]               = useState(0)
 
   useEffect(() => {
+    function apply(snap: QuestionnaireSnapshot) {
+      setUserId(snap.userId)
+      setFamilyId(snap.familyId)
+      setMembers(snap.members)
+    }
+    // Show what this screen last loaded (or what was preloaded after the
+    // home screen) right away, then refresh it
+    const cached = readCache<QuestionnaireSnapshot>(QUESTIONNAIRE_CACHE_KEY)
+    if (cached) apply(cached)
+
     ;(async () => {
       // Family id is remembered after the first lookup — no round trip per screen
       const ctx = await getFamilyContext(supabase)
       if (!ctx) return
-      const user = { id: ctx.userId }
-      const fu = { family_id: ctx.familyId }
-      setUserId(user.id)
-      setFamilyId(fu.family_id)
-      const { data: membersData } = await supabase
-        .from('members').select('*').eq('family_id', fu.family_id).eq('is_archived', false)
-      setMembers((membersData ?? []).map((m: any) => ({
-        id: m.id, familyId: m.family_id, name: m.name,
-        avatarColor: m.avatar_color, avatarUrl: m.avatar_url ?? null,
-        isArchived: m.is_archived, createdAt: m.created_at, celebrationMode: m.celebration_mode ?? false,
-      })))
+      const snap = await loadQuestionnaireSnapshot(supabase, ctx)
+      apply(snap)
+      writeCache(QUESTIONNAIRE_CACHE_KEY, snap, ctx.userId, QUESTIONNAIRE_PERSIST)
     })()
   }, [])
 
