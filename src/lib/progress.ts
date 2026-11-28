@@ -89,7 +89,8 @@ export function computeProgress(
   let achieved: number
   if (task.taskType === 'duration') {
     achieved = Math.round(relevantLogs.reduce((sum, l) => {
-      const mins = l.durationSeconds != null ? l.durationSeconds / 60 : (l.durationMinutes ?? 0)
+      const mins = l.progressMinutes
+        ?? (l.durationSeconds != null ? l.durationSeconds / 60 : (l.durationMinutes ?? 0))
       return sum + mins
     }, 0))
   } else if (cadence.timesPerDay && cadence.per !== 'day') {

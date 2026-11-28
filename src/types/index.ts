@@ -102,6 +102,10 @@ export interface LogEntry {
   durationSeconds: number | null
   notes: string | null
   tags: string[]
+  /** Set on entries rebuilt from per-day counts (see expandSummaryRow): the
+   *  minutes this entry contributes to duration progress, overriding
+   *  durationSeconds/durationMinutes for that calculation */
+  progressMinutes?: number
 }
 
 export interface FamilyUser {

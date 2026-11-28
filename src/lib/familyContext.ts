@@ -8,6 +8,8 @@ export interface FamilyContext {
 }
 
 const KEY = 'family-context'
+/** Re-validate the remembered family once per app session, not per screen */
+let revalidated = false
 
 /**
  * The signed-in user and their family. Every screen needs the family id
@@ -25,7 +27,10 @@ export async function getFamilyContext(supabase: any): Promise<FamilyContext | n
   const cached = readCache<FamilyContext>(KEY, user.id)
   if (cached && cached.userId === user.id && cached.isApproved) {
     // Re-validate without blocking the screen (e.g. removed from the family)
-    void lookup(supabase, user.id)
+    if (!revalidated) {
+      revalidated = true
+      void lookup(supabase, user.id)
+    }
     return cached
   }
   return lookup(supabase, user.id)

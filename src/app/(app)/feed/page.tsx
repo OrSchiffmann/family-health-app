@@ -13,6 +13,7 @@ import { computeProgress, computeDayStreak, getActiveCadence } from '@/lib/progr
 import { fetchLogs, groupByTask } from '@/lib/logs'
 import { getFamilyContext } from '@/lib/familyContext'
 import { readCache, writeCache } from '@/lib/cache'
+import { fetchFamilyBundle } from '@/lib/bundle'
 import Toast from '@/components/ui/Toast'
 import Confetti from '@/components/ui/Confetti'
 
@@ -92,19 +93,33 @@ export default function FeedPage() {
     setFamilyId(familyId)
 
     // Covers the current period for any cadence (incl. a week straddling the
-    // month boundary). Paged — a plain select silently caps at 1000 rows.
-    // Fetched by family, in parallel with the tasks rather than after them.
+    // month boundary).
     const since = startOfMonth(subDays(new Date(), 6)).toISOString()
-    const [{ data: familyData }, { data: membersData }, { data: tasksData }, allLogs] = await Promise.all([
-      supabase.from('families').select('first_day_of_week, reminder_enabled, reminder_time').eq('id', familyId).single(),
-      supabase.from('members').select('*').eq('family_id', familyId).eq('is_archived', false),
-      supabase
-        .from('tasks')
-        .select(`*, categories(*), subcategories(*), cadence_versions(*), tags(*), attachments(*)`)
-        .eq('family_id', familyId)
-        .eq('is_archived', filters.showArchived ? true : false),
-      fetchLogs(supabase, [], { since, familyId }),
-    ])
+
+    // One call returns family, members, tasks and the month's logs as
+    // per-day counts. Each call to Supabase costs ~0.3s+, and the logs alone
+    // used to take several sequential pages of individual rows.
+    let familyData: any, membersData: any[] | null, tasksData: any[] | null, allLogs: LogEntry[]
+    const bundle = await fetchFamilyBundle(supabase, familyId, since, filters.showArchived)
+    if (bundle) {
+      ;({ family: familyData, members: membersData, tasks: tasksData, logs: allLogs } = bundle)
+    } else {
+      // Bundle function not installed — individual queries, in parallel
+      const results = await Promise.all([
+        supabase.from('families').select('first_day_of_week, reminder_enabled, reminder_time').eq('id', familyId).single(),
+        supabase.from('members').select('*').eq('family_id', familyId).eq('is_archived', false),
+        supabase
+          .from('tasks')
+          .select(`*, categories(*), subcategories(*), cadence_versions(*), tags(*), attachments(*)`)
+          .eq('family_id', familyId)
+          .eq('is_archived', filters.showArchived ? true : false),
+        fetchLogs(supabase, [], { since, familyId }),
+      ])
+      familyData = results[0].data
+      membersData = results[1].data
+      tasksData = results[2].data
+      allLogs = results[3]
+    }
 
     if (familyData?.first_day_of_week) {
       setFirstDayOfWeek(toDateFnsDay(familyData.first_day_of_week as FirstDayOfWeek))
@@ -212,6 +227,21 @@ export default function FeedPage() {
 
   useEffect(() => { loadData() }, [loadData])
 
+  // Map each member's age to the exercise_library "target" bucket it should
+  // draw from. A string, so the effect below only re-runs (and re-queries)
+  // when the buckets actually change — not on every reload of the same data.
+  const exerciseTargets = useMemo(() => {
+    const targets = new Set<'toddler' | 'child' | 'adult'>()
+    memberAges.forEach(({ months }) => {
+      if (months == null) targets.add('adult')
+      else if (months <= 42) targets.add('toddler')
+      else if (months <= 72) targets.add('child')
+      else targets.add('adult')
+    })
+    if (targets.size === 0) targets.add('adult')
+    return Array.from(targets).sort().join(',')
+  }, [memberAges])
+
   // Exercise of the day — deterministic daily pick, scoped to targets relevant to this family
   useEffect(() => {
     const todayKey = new Date().toDateString()
@@ -221,22 +251,14 @@ export default function FeedPage() {
     }
     if (members.length === 0) return
 
-    // Map each member's age to the exercise_library "target" bucket it should draw from
-    const targets = new Set<'toddler' | 'child' | 'adult'>()
-    memberAges.forEach(({ months }) => {
-      if (months == null) targets.add('adult')
-      else if (months <= 42) targets.add('toddler')
-      else if (months <= 72) targets.add('child')
-      else targets.add('adult')
-    })
-    if (targets.size === 0) targets.add('adult')
+    const targets = exerciseTargets.split(',')
 
     ;(async () => {
       const { data } = await supabase
         .from('exercise_library')
         .select('name, name_en, description, exercise_library_categories(emoji)')
         .eq('is_active', true)
-        .in('target', Array.from(targets))
+        .in('target', targets)
       if (!data || data.length === 0) return
 
       // Deterministic per day AND per family, so different families see different picks
@@ -253,7 +275,7 @@ export default function FeedPage() {
         emoji: pick.exercise_library_categories?.emoji ?? '💡',
       })
     })()
-  }, [members.length, memberAges, familyId])
+  }, [members.length, exerciseTargets, familyId])
 
   function dismissDaily() {
     localStorage.setItem('daily_exercise_dismissed', new Date().toDateString())
