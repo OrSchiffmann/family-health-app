@@ -11,12 +11,27 @@ import ExecutionModal from '@/components/tasks/ExecutionModal'
 import type { TaskWithDetails, Member, Category, CadenceProgress, LogEntry, FirstDayOfWeek } from '@/types'
 import { computeProgress, computeDayStreak, getActiveCadence } from '@/lib/progress'
 import { fetchLogs, groupByTask } from '@/lib/logs'
+import { getFamilyContext } from '@/lib/familyContext'
+import { readCache, writeCache } from '@/lib/cache'
 import Toast from '@/components/ui/Toast'
 import Confetti from '@/components/ui/Confetti'
 
 function toDateFnsDay(d: FirstDayOfWeek): 0 | 1 | 6 {
   return d === 'sunday' ? 0 : d === 'monday' ? 1 : 6
 }
+
+/** What the feed last showed, so it can render instantly next time */
+interface FeedSnapshot {
+  familyId: string
+  members: Member[]
+  memberAges: { id: string; months: number | null }[]
+  tasks: TaskWithDetails[]
+  categories: Category[]
+  logs: LogEntry[]
+  firstDayOfWeek: 0 | 1 | 6
+  reminderSettings: { enabled: boolean; time: string }
+}
+const FEED_CACHE_KEY = 'feed'
 
 export default function FeedPage() {
   const router = useRouter()
@@ -49,25 +64,38 @@ export default function FeedPage() {
     search: '',
   })
 
+  // Show what the feed last showed right away; loadData refreshes it
+  useEffect(() => {
+    const snap = readCache<FeedSnapshot>(FEED_CACHE_KEY)
+    if (!snap) return
+    setFamilyId(snap.familyId)
+    setMembers(snap.members)
+    setMemberAges(snap.memberAges)
+    setTasks(snap.tasks)
+    setCategories(snap.categories)
+    setLogs(snap.logs)
+    setFirstDayOfWeek(snap.firstDayOfWeek)
+    setReminderSettings(snap.reminderSettings)
+    setLoading(false)
+  }, [])
+
   const loadData = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true)
 
-    const user = await getCurrentUser(supabase)
-    if (!user) return
-
-    const { data: fu } = await supabase
-      .from('family_users')
-      .select('family_id, is_approved')
-      .eq('user_id', user.id)
-      .limit(1)
-      .single()
-
-    if (!fu) { router.push('/onboarding'); return }
-    if (fu.is_approved === false) { router.push('/pending'); return }
-    const familyId = fu.family_id
+    const ctx = await getFamilyContext(supabase)
+    if (!ctx) {
+      if (await getCurrentUser(supabase)) router.push('/onboarding')
+      return
+    }
+    if (!ctx.isApproved) { router.push('/pending'); return }
+    const familyId = ctx.familyId
     setFamilyId(familyId)
 
-    const [{ data: familyData }, { data: membersData }, { data: tasksData }] = await Promise.all([
+    // Covers the current period for any cadence (incl. a week straddling the
+    // month boundary). Paged — a plain select silently caps at 1000 rows.
+    // Fetched by family, in parallel with the tasks rather than after them.
+    const since = startOfMonth(subDays(new Date(), 6)).toISOString()
+    const [{ data: familyData }, { data: membersData }, { data: tasksData }, allLogs] = await Promise.all([
       supabase.from('families').select('first_day_of_week, reminder_enabled, reminder_time').eq('id', familyId).single(),
       supabase.from('members').select('*').eq('family_id', familyId).eq('is_archived', false),
       supabase
@@ -75,6 +103,7 @@ export default function FeedPage() {
         .select(`*, categories(*), subcategories(*), cadence_versions(*), tags(*), attachments(*)`)
         .eq('family_id', familyId)
         .eq('is_archived', filters.showArchived ? true : false),
+      fetchLogs(supabase, [], { since, familyId }),
     ])
 
     if (familyData?.first_day_of_week) {
@@ -85,7 +114,7 @@ export default function FeedPage() {
       time: (familyData?.reminder_time ?? '18:00').slice(0, 5),
     })
 
-    setMembers((membersData ?? []).map((m: any) => ({
+    const memberList: Member[] = (membersData ?? []).map((m: any) => ({
       id: m.id,
       familyId: m.family_id,
       name: m.name,
@@ -94,15 +123,17 @@ export default function FeedPage() {
       isArchived: m.is_archived,
       createdAt: m.created_at,
       celebrationMode: m.celebration_mode ?? false,
-    })))
+    }))
+    setMembers(memberList)
 
-    setMemberAges((membersData ?? []).map((m: any) => {
+    const ages = (membersData ?? []).map((m: any) => {
       if (!m.birth_date) return { id: m.id, months: null }
       const birth = new Date(m.birth_date)
       const months = (new Date().getFullYear() - birth.getFullYear()) * 12
                    + (new Date().getMonth() - birth.getMonth())
       return { id: m.id, months }
-    }))
+    })
+    setMemberAges(ages)
 
     const cats: Category[] = []
     const enriched: TaskWithDetails[] = (tasksData ?? []).map((t: any) => {
@@ -153,17 +184,30 @@ export default function FeedPage() {
       enriched.forEach((t) => { if (expiredIds.includes(t.id)) t.isArchived = true })
     }
 
+    const visibleTasks = enriched.filter((t) => !t.isArchived || filters.showArchived)
     setCategories(cats)
-    setTasks(enriched.filter((t) => !t.isArchived || filters.showArchived))
+    setTasks(visibleTasks)
 
-    const taskIds = enriched.map((t) => t.id)
-    // Covers the current period for any cadence (incl. a week straddling the
-    // month boundary). Paged — a plain select silently caps at 1000 rows.
-    const since = startOfMonth(subDays(new Date(), 6)).toISOString()
-    setLogs(await fetchLogs(supabase, taskIds, { since }))
+    // Same rows as before: only logs of the tasks loaded above
+    const taskIdSet = new Set(enriched.map((t) => t.id))
+    const feedLogs = allLogs.filter((l) => taskIdSet.has(l.taskId))
+    setLogs(feedLogs)
 
     setLoading(false)
     setRefreshing(false)
+
+    if (!filters.showArchived) {
+      const firstDay = familyData?.first_day_of_week
+        ? toDateFnsDay(familyData.first_day_of_week as FirstDayOfWeek) : 0
+      writeCache(FEED_CACHE_KEY, {
+        familyId, members: memberList, memberAges: ages, tasks: visibleTasks, categories: cats,
+        logs: feedLogs, firstDayOfWeek: firstDay,
+        reminderSettings: {
+          enabled: familyData?.reminder_enabled ?? false,
+          time: (familyData?.reminder_time ?? '18:00').slice(0, 5),
+        },
+      } satisfies FeedSnapshot)
+    }
   }, [filters.showArchived])
 
   useEffect(() => { loadData() }, [loadData])

@@ -2,7 +2,8 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
-import { createClient, getCurrentUser } from '@/lib/supabase/client'
+import { createClient } from '@/lib/supabase/client'
+import { getFamilyContext } from '@/lib/familyContext'
 import type { Member } from '@/types'
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -87,11 +88,12 @@ export default function QuestionnairePage() {
 
   useEffect(() => {
     ;(async () => {
-      const user = await getCurrentUser(supabase)
-      if (!user) return
+      // Family id is remembered after the first lookup — no round trip per screen
+      const ctx = await getFamilyContext(supabase)
+      if (!ctx) return
+      const user = { id: ctx.userId }
+      const fu = { family_id: ctx.familyId }
       setUserId(user.id)
-      const { data: fu } = await supabase.from('family_users').select('family_id').eq('user_id', user.id).single()
-      if (!fu) return
       setFamilyId(fu.family_id)
       const { data: membersData } = await supabase
         .from('members').select('*').eq('family_id', fu.family_id).eq('is_archived', false)

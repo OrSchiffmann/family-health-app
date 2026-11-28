@@ -1,7 +1,9 @@
 'use client'
 
 import { useState, useEffect, useMemo } from 'react'
-import { createClient, getCurrentUser } from '@/lib/supabase/client'
+import { createClient } from '@/lib/supabase/client'
+import { getFamilyContext } from '@/lib/familyContext'
+import { readCache, writeCache } from '@/lib/cache'
 import { Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, ComposedChart, Line, Legend } from 'recharts'
 import {
   format, parseISO, eachDayOfInterval,
@@ -108,6 +110,16 @@ function groupByDay(logs: LogEntry[]) {
 
 /** Columns the statistics view reads — notes and other fields are only needed
  *  on the task tab, which runs its own query */
+/** What the screen last loaded, kept in memory so coming back is instant */
+interface StatsSnapshot {
+  members: Member[]
+  categories: Category[]
+  tasks: TaskWithDetails[]
+  allLogs: TimedLog[]
+  firstDayOfWeek: 0 | 1 | 6
+}
+const STATS_CACHE_KEY = 'statistics'
+
 const LOG_COLUMNS = 'id, task_id, member_id, logged_at, execution_time, completed, duration_minutes, duration_seconds'
 
 export default function StatisticsPage() {
@@ -132,12 +144,22 @@ export default function StatisticsPage() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
+    // Show what this screen last loaded right away, then refresh it
+    const snap = readCache<StatsSnapshot>(STATS_CACHE_KEY)
+    if (snap) {
+      setMembers(snap.members)
+      setCategories(snap.categories)
+      setTasks(snap.tasks)
+      setAllLogs(snap.allLogs)
+      setFirstDayOfWeek(snap.firstDayOfWeek)
+      setLoading(false)
+    }
+
     async function load() {
-      const user = await getCurrentUser(supabase)
-      if (!user) return
-      const { data: fu } = await supabase
-        .from('family_users').select('family_id').eq('user_id', user.id).limit(1).single()
-      if (!fu) return
+      // Family id is remembered after the first lookup — no round trip per screen
+      const ctx = await getFamilyContext(supabase)
+      if (!ctx) return
+      const fu = { family_id: ctx.familyId }
 
       const [{ data: familyData }, { data: membersData }, { data: tasksData }] = await Promise.all([
         supabase.from('families').select('first_day_of_week').eq('id', fu.family_id).single(),
@@ -146,16 +168,16 @@ export default function StatisticsPage() {
           .eq('family_id', fu.family_id).eq('is_archived', false),
       ])
 
-      if (familyData?.first_day_of_week) {
-        const d = familyData.first_day_of_week
-        setFirstDayOfWeek(d === 'sunday' ? 0 : d === 'monday' ? 1 : 6)
-      }
+      const d = familyData?.first_day_of_week
+      const fdow: 0 | 1 | 6 = !d ? 0 : d === 'sunday' ? 0 : d === 'monday' ? 1 : 6
+      if (d) setFirstDayOfWeek(fdow)
 
-      setMembers((membersData ?? []).map((m: any) => ({
+      const memberList: Member[] = (membersData ?? []).map((m: any) => ({
         id: m.id, familyId: m.family_id, name: m.name,
         avatarColor: m.avatar_color, avatarUrl: m.avatar_url ?? null,
         isArchived: m.is_archived, createdAt: m.created_at, celebrationMode: m.celebration_mode ?? false,
-      })))
+      }))
+      setMembers(memberList)
 
       const cats: Category[] = []
       const enriched: TaskWithDetails[] = (tasksData ?? []).map((t: any) => {
@@ -193,8 +215,13 @@ export default function StatisticsPage() {
         since: subDays(new Date(), HISTORY_DAYS).toISOString(),
         columns: LOG_COLUMNS,
       })
-      setAllLogs(logs.map(toTimedLog))
+      const timed = logs.map(toTimedLog)
+      setAllLogs(timed)
       setLoading(false)
+      // Memory only: 90 days of logs isn't worth localStorage space
+      writeCache(STATS_CACHE_KEY, {
+        members: memberList, categories: cats, tasks: enriched, allLogs: timed, firstDayOfWeek: fdow,
+      } satisfies StatsSnapshot, undefined, false)
     }
     load()
   }, [])

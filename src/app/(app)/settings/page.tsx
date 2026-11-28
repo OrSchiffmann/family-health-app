@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
+import { clearCache } from '@/lib/cache'
 import { createClient, getCurrentUser } from '@/lib/supabase/client'
 import type { Member, FamilyUser, Tag, Family } from '@/types'
 
@@ -280,6 +281,7 @@ export default function SettingsPage() {
   }
 
   async function handleSignOut() {
+    clearCache()
     await supabase.auth.signOut()
     router.push('/login')
   }

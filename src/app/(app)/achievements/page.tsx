@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { createClient, getCurrentUser } from '@/lib/supabase/client'
+import { createClient } from '@/lib/supabase/client'
+import { getFamilyContext } from '@/lib/familyContext'
 import type { Member } from '@/types'
 import { fetchLogsWithSummary } from '@/lib/logs'
 
@@ -25,10 +26,10 @@ export default function AchievementsPage() {
 
   useEffect(() => {
     ;(async () => {
-      const user = await getCurrentUser(supabase)
-      if (!user) return
-      const { data: fu } = await supabase.from('family_users').select('family_id').eq('user_id', user.id).limit(1).single()
-      if (!fu) return
+      // Family id is remembered after the first lookup — no round trip per screen
+      const ctx = await getFamilyContext(supabase)
+      if (!ctx) return
+      const fu = { family_id: ctx.familyId }
 
       const [{ data: membersData }, { data: tasksData }] = await Promise.all([
         supabase.from('members').select('*').eq('family_id', fu.family_id).eq('is_archived', false),
