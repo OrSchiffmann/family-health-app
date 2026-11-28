@@ -16,6 +16,11 @@ interface Props {
 
 const TIMER_KEY = 'active_timer'
 
+/** Most executions one update can record, for any task */
+const MAX_EXECUTIONS = 100
+/** Executions saved in parallel per round trip */
+const SAVE_BATCH = 10
+
 export default function ExecutionModal({ taskId, memberId, members, onClose, onSaved }: Props) {
   const supabase = createClient()
   const [task, setTask] = useState<TaskWithDetails | null>(null)
@@ -29,6 +34,8 @@ export default function ExecutionModal({ taskId, memberId, members, onClose, onS
   const [timerSeconds, setTimerSeconds] = useState(0)
   const [timerRunning, setTimerRunning] = useState(false)
   const [execCount, setExecCount] = useState(1)
+  /** Typed text while the count field is being edited, so it can be cleared */
+  const [execCountText, setExecCountText] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [showCelebration, setShowCelebration] = useState(false)
@@ -139,10 +146,12 @@ export default function ExecutionModal({ taskId, memberId, members, onClose, onS
     if (!cadence) { setSaving(false); return }
 
     const useTimerSeconds = task.taskType === 'duration' && timerMode && timerSeconds > 0
-    const times = cadence.timesPerDay ? execCount : 1
-    let saveErr = null
-    for (let i = 0; i < times; i++) {
-      const { error: err } = await supabase.rpc('log_execution', {
+    // Any done/not-done task can record several executions at once, up to
+    // MAX_EXECUTIONS — independent of the task's daily target
+    const times = task.taskType === 'done_not_done' && completed
+      ? Math.min(Math.max(1, execCount), MAX_EXECUTIONS)
+      : 1
+    const logOne = () => supabase.rpc('log_execution', {
         p_task_id: taskId,
         p_member_id: selectedMemberId,
         p_cadence_version_id: cadence.id,
@@ -153,7 +162,12 @@ export default function ExecutionModal({ taskId, memberId, members, onClose, onS
         p_execution_time: executionTime || new Date().toISOString(),
         p_tag_ids: selectedTags,
       })
-      if (err) { saveErr = err; break }
+    let saveErr = null
+    // In batches, so 100 executions don't mean 100 sequential round trips
+    for (let done = 0; done < times && !saveErr; done += SAVE_BATCH) {
+      const batch = Array.from({ length: Math.min(SAVE_BATCH, times - done) }, logOne)
+      const results = await Promise.all(batch)
+      saveErr = results.find((r) => r.error)?.error ?? null
     }
 
     if (!saveErr && photoFile) {
@@ -246,22 +260,47 @@ export default function ExecutionModal({ taskId, memberId, members, onClose, onS
           </label>
         )}
 
-        {/* Repetition count — shown when task has timesPerDay compound cadence */}
-        {task?.taskType === 'done_not_done' && cadence?.timesPerDay && (
+        {/* Repetition count — any done/not-done task can record several
+            executions at once, up to MAX_EXECUTIONS */}
+        {task?.taskType === 'done_not_done' && completed && (
           <div>
             <label className="text-sm font-medium text-gray-700 mb-2 block">
               כמה פעמים בוצע?
-              <span className="text-xs text-gray-400 mr-1">(יעד: {cadence.timesPerDay} פעמים)</span>
+              {cadence?.timesPerDay
+                ? <span className="text-xs text-gray-400 mr-1">(יעד: {cadence.timesPerDay} פעמים ביום)</span>
+                : cadence?.targetCount
+                  ? <span className="text-xs text-gray-400 mr-1">(יעד: {cadence.targetCount} {cadence.per === 'day' ? 'ביום' : cadence.per === 'week' ? 'בשבוע' : 'בחודש'})</span>
+                  : null}
             </label>
             <div className="flex items-center gap-4">
               <button
-                onClick={() => setExecCount(c => Math.max(1, c - 1))}
+                type="button"
+                aria-label="פחות"
+                onClick={() => { setExecCountText(null); setExecCount(c => Math.max(1, c - 1)) }}
                 className="h-10 w-10 rounded-full bg-gray-100 flex items-center justify-center text-xl font-bold text-gray-600">−</button>
-              <span className="text-3xl font-bold text-teal-600 flex-1 text-center">{execCount}</span>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={MAX_EXECUTIONS}
+                value={execCountText ?? String(execCount)}
+                onChange={(e) => {
+                  setExecCountText(e.target.value)
+                  const n = parseInt(e.target.value, 10)
+                  if (!isNaN(n)) setExecCount(Math.min(MAX_EXECUTIONS, Math.max(1, n)))
+                }}
+                onBlur={() => setExecCountText(null)}
+                className="text-3xl font-bold text-teal-600 flex-1 text-center bg-transparent outline-none w-0"
+              />
               <button
-                onClick={() => setExecCount(c => Math.min(cadence.timesPerDay!, c + 1))}
+                type="button"
+                aria-label="יותר"
+                onClick={() => { setExecCountText(null); setExecCount(c => Math.min(MAX_EXECUTIONS, c + 1)) }}
                 className="h-10 w-10 rounded-full bg-gray-100 flex items-center justify-center text-xl font-bold text-gray-600">+</button>
             </div>
+            {execCount >= MAX_EXECUTIONS && (
+              <p className="text-xs text-gray-400 text-center mt-1">ניתן לרשום עד {MAX_EXECUTIONS} ביצועים בכל עדכון</p>
+            )}
           </div>
         )}
 
