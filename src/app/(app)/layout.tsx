@@ -1,6 +1,10 @@
 import BottomNav from '@/components/ui/BottomNav'
 
-export const dynamic = 'force-dynamic'
+// No `dynamic = 'force-dynamic'`: these screens are client components that
+// load their own data, so their shells can be prerendered and served from the
+// CDN instead of invoking a server function on every navigation. Pages that
+// read cookies on the server (tasks/new, tasks/[id]/edit) stay dynamic
+// automatically.
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   return (

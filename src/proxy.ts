@@ -42,5 +42,17 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/((?!_next/static|_next/image|favicon.ico|manifest.json|icon|apple-icon).*)'],
+  matcher: [
+    {
+      source: '/((?!_next/static|_next/image|favicon.ico|manifest.json|icon|apple-icon).*)',
+      // Link prefetches (e.g. every bottom-nav tab, on every screen) only
+      // fetch page shells, which hold no user data; running the auth check
+      // for each one meant several server round trips per navigation. Real
+      // navigations still go through it, and RLS protects all data reads.
+      missing: [
+        { type: 'header', key: 'next-router-prefetch' },
+        { type: 'header', key: 'purpose', value: 'prefetch' },
+      ],
+    },
+  ],
 }
