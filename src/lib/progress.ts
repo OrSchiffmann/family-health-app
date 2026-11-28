@@ -1,5 +1,5 @@
-import { startOfDay, startOfWeek, startOfMonth, endOfDay, endOfWeek, endOfMonth } from 'date-fns'
-import type { TaskWithDetails, CadenceProgress, LogEntry, CadenceVersion, CadencePer } from '@/types'
+import { startOfDay, startOfWeek, startOfMonth, endOfDay, endOfWeek, endOfMonth, subDays, addDays } from 'date-fns'
+import type { TaskWithDetails, CadenceProgress, LogEntry, CadenceVersion, CadencePer, Member } from '@/types'
 
 export function getWindowBounds(per: CadencePer, firstDayOfWeek: 0 | 1 | 6 = 0): [Date, Date] {
   const now = new Date()
@@ -114,4 +114,37 @@ export function computeProgress(
   const effectiveTimesPerDay = cadence.per === 'day' ? null : cadence.timesPerDay
 
   return { target, achieved, per: cadence.per, taskType: task.taskType, timesPerDay: effectiveTimesPerDay }
+}
+
+/** Weekly recap on the home screen: executions in the last completed week
+ *  (before `weekStart`) vs the week before, and who did the most */
+export function computeWeeklyRecap(
+  logs: LogEntry[],
+  members: Member[],
+  weekStart: Date,
+  firstDayOfWeek: 0 | 1 | 6 = 0,
+) {
+  const lastWeekEnd = subDays(weekStart, 1)
+  const lastWeekStart = startOfWeek(lastWeekEnd, { weekStartsOn: firstDayOfWeek })
+  const prevWeekEnd = subDays(lastWeekStart, 1)
+  const prevWeekStart = startOfWeek(prevWeekEnd, { weekStartsOn: firstDayOfWeek })
+
+  const inRange = (d: Date, start: Date, end: Date) => d >= start && d <= addDays(end, 1)
+  const isDone = (l: LogEntry) => l.completed || (l.durationMinutes ?? 0) > 0 || (l.durationSeconds ?? 0) > 0
+
+  const lastWeekLogs = logs.filter((l) => isDone(l) && inRange(new Date(l.executionTime ?? l.loggedAt), lastWeekStart, lastWeekEnd))
+  const prevWeekLogs = logs.filter((l) => isDone(l) && inRange(new Date(l.executionTime ?? l.loggedAt), prevWeekStart, prevWeekEnd))
+
+  const perMember = members.map((m) => ({
+    member: m,
+    count: lastWeekLogs.filter((l) => l.memberId === m.id).length,
+  })).filter((x) => x.count > 0).sort((a, b) => b.count - a.count)
+
+  return {
+    total: lastWeekLogs.length,
+    delta: lastWeekLogs.length - prevWeekLogs.length,
+    topMember: perMember[0] ?? null,
+    lastWeekStart,
+    lastWeekEnd,
+  }
 }

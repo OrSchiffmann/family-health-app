@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { subDays } from 'date-fns'
 import { createClient } from '@/lib/supabase/client'
@@ -8,6 +8,7 @@ import { getFamilyContext } from '@/lib/familyContext'
 import type { TaskWithDetails, Member, LogEntry } from '@/types'
 import { computeProgress, getActiveCadence } from '@/lib/progress'
 import { fetchLogs } from '@/lib/logs'
+import { buildOptimisticEntries, saveExecution, type ExecutionRequest } from '@/lib/executionSave'
 import CelebrationOverlay from '@/components/ui/CelebrationOverlay'
 
 type Step = 'member' | 'tasks' | 'done'
@@ -22,11 +23,16 @@ export default function KidModePage() {
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [firstDayOfWeek, setFirstDayOfWeek] = useState<0 | 1 | 6>(0)
   const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
   const [showCelebration, setShowCelebration] = useState(false)
+  const [saveError, setSaveError] = useState('')
+  /** Entries shown before their save finished, by save */
+  const pendingLogsRef = useRef(new Map<string, LogEntry[]>())
+  /** Only the latest load may update the screen */
+  const loadSeqRef = useRef(0)
 
   const loadData = useCallback(async () => {
     // Family id is remembered after the first lookup — no round trip per screen
+    const seq = ++loadSeqRef.current
     const ctx = await getFamilyContext(supabase)
     if (!ctx) return
     const fu = { family_id: ctx.familyId }
@@ -71,9 +77,12 @@ export default function KidModePage() {
     setTasks(enriched)
 
     const ids = enriched.map((t) => t.id)
-    setLogs(await fetchLogs(supabase, ids, {
+    const fetched = await fetchLogs(supabase, ids, {
       since: subDays(new Date(), 35).toISOString(),
-    }))
+    })
+    if (seq !== loadSeqRef.current) return
+    // Saves still in flight stay on screen
+    setLogs([...fetched, ...Array.from(pendingLogsRef.current.values()).flat()])
     setLoading(false)
   }, [])
 
@@ -89,30 +98,46 @@ export default function KidModePage() {
   }
 
   function selectMember(m: Member) {
+    setSaveError('')
     setSelectedMember(m)
     setStep(pendingTasksFor(m.id).length > 0 ? 'tasks' : 'done')
   }
 
-  async function markDone(task: TaskWithDetails) {
-    if (!selectedMember || saving) return
-    setSaving(true)
+  /** Celebrates right away; the save runs in the background and is taken
+   *  back, with a message, if it fails */
+  function markDone(task: TaskWithDetails) {
+    if (!selectedMember) return
     const cadence = getActiveCadence(task.cadenceVersions, new Date())
-    if (!cadence) { setSaving(false); return }
-    const { error } = await supabase.rpc('log_execution', {
-      p_task_id: task.id,
-      p_member_id: selectedMember.id,
-      p_cadence_version_id: cadence.id,
-      p_completed: true,
-      p_duration_minutes: null,
-      p_duration_seconds: null,
-      p_notes: null,
-      p_execution_time: new Date().toISOString(),
-      p_tag_ids: [],
-    })
-    setSaving(false)
-    if (error) return
-    await loadData()
+    if (!cadence) return
+    const req: ExecutionRequest = {
+      taskId: task.id,
+      memberId: selectedMember.id,
+      cadenceVersionId: cadence.id,
+      completed: true,
+      durationMinutes: null,
+      durationSeconds: null,
+      notes: null,
+      executionTime: new Date().toISOString(),
+      tagIds: [],
+      times: 1,
+      photo: null,
+      photoTitle: '',
+    }
+    const entries = buildOptimisticEntries(req)
+    const key = entries[0].id
+    pendingLogsRef.current.set(key, entries)
+    setLogs((prev) => [...prev, ...entries])
+    setSaveError('')
     setShowCelebration(true)
+
+    saveExecution(supabase, req).then((result) => {
+      pendingLogsRef.current.delete(key)
+      if (!result.ok) {
+        setLogs((prev) => prev.filter((l) => l.id !== key))
+        setSaveError(`לא הצלחנו לשמור את "${task.title}" — נסו שוב`)
+      }
+      loadData()
+    })
   }
 
   function afterCelebration() {
@@ -135,6 +160,8 @@ export default function KidModePage() {
 
   const pending = selectedMember ? pendingTasksFor(selectedMember.id) : []
   const currentTask = pending[0]
+  // A save that failed after "all done" puts its task back
+  const view: Step = step === 'done' && currentTask ? 'tasks' : step
 
   return (
     <div className="fixed inset-0 flex flex-col bg-[#F0FAFA]" dir="rtl">
@@ -144,7 +171,13 @@ export default function KidModePage() {
         ✕
       </button>
 
-      {step === 'member' && (
+      {saveError && (
+        <div role="alert" className="absolute top-4 inset-x-16 z-10 rounded-2xl bg-red-50 text-red-600 px-4 py-2 text-sm font-semibold text-center shadow-sm">
+          {saveError}
+        </div>
+      )}
+
+      {view === 'member' && (
         <div className="flex-1 flex flex-col items-center justify-center gap-6 px-8">
           <p className="text-2xl font-bold text-gray-700 mb-2">מי אתה? 👋</p>
           <div className="grid grid-cols-2 gap-5 w-full max-w-sm">
@@ -162,7 +195,7 @@ export default function KidModePage() {
         </div>
       )}
 
-      {step === 'tasks' && currentTask && (
+      {view === 'tasks' && currentTask && (
         <div className="flex-1 flex flex-col items-center justify-center px-8 gap-8">
           <div className="text-center">
             <div className="text-6xl mb-4">⭐</div>
@@ -171,17 +204,17 @@ export default function KidModePage() {
           </div>
           <button
             onClick={() => markDone(currentTask)}
-            disabled={saving}
             className="h-56 w-56 rounded-full flex items-center justify-center text-white text-6xl shadow-2xl active:scale-90 transition-transform disabled:opacity-60"
             style={{ background: 'linear-gradient(135deg, #0AB5B5, #06B6D4)', boxShadow: '0 12px 40px rgba(10,181,181,0.5)' }}
           >
-            {saving ? '⏳' : '✓'}
+            ✓
           </button>
           <p className="text-lg font-semibold text-gray-500">עשיתי! 🎉</p>
+
         </div>
       )}
 
-      {step === 'done' && (
+      {view === 'done' && (
         <div className="flex-1 flex flex-col items-center justify-center gap-4 px-8 text-center">
           <div className="text-7xl">🏆</div>
           <h1 className="text-3xl font-bold text-gray-900">כל הכבוד {selectedMember?.name}!</h1>
