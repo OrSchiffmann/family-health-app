@@ -13,7 +13,7 @@ import {
 import { he } from 'date-fns/locale'
 import type { Member, Category, TaskWithDetails, LogEntry } from '@/types'
 import { getActiveCadence } from '@/lib/progress'
-import { fetchLogs, mapLogRow, groupByTask } from '@/lib/logs'
+import { fetchLogsWithSummary, mapLogRow, groupByTask } from '@/lib/logs'
 import MemberChip from '@/components/ui/MemberChip'
 
 type Tab = 'summary' | 'consistency' | 'categories' | 'weekday' | 'task'
@@ -187,8 +187,9 @@ export default function StatisticsPage() {
       setTasks(enriched)
       const ids = enriched.map((t) => t.id)
 
-      // Paged — 90 days of logs comfortably exceeds the silent 1000-row cap
-      const logs = await fetchLogs(supabase, ids, {
+      // Days before the nightly summary cutoff come as per-day counts; only
+      // the last ~72 hours are read row by row
+      const logs = await fetchLogsWithSummary(supabase, ids, {
         since: subDays(new Date(), HISTORY_DAYS).toISOString(),
         columns: LOG_COLUMNS,
       })
