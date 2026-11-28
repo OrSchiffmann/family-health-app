@@ -12,6 +12,9 @@ interface FetchOptions {
   before?: string
   /** ISO timestamp; only rows written (inserted_at) at or after it */
   insertedSince?: string
+  /** Select by family (through the task) instead of by task ids — so logs
+   *  can be fetched in parallel with the tasks, without waiting for their ids */
+  familyId?: string
   /** Columns to select — defaults to everything */
   columns?: string
 }
@@ -19,9 +22,9 @@ interface FetchOptions {
 export async function fetchLogRows(
   supabase: any,
   taskIds: string[],
-  { since, before, insertedSince, columns = '*' }: FetchOptions = {},
+  { since, before, insertedSince, familyId, columns = '*' }: FetchOptions = {},
 ): Promise<any[]> {
-  if (taskIds.length === 0) return []
+  if (taskIds.length === 0 && !familyId) return []
 
   const rows: any[] = []
   // Keyset paging: each page continues after the last row of the previous one,
@@ -31,7 +34,9 @@ export async function fetchLogRows(
   const canKeyset = columns === '*' || (/\bid\b/.test(columns) && /\blogged_at\b/.test(columns))
   let last: { logged_at: string; id: string } | null = null
   for (let from = 0; ; from += PAGE_SIZE) {
-    let query = supabase.from('log_entries').select(columns).in('task_id', taskIds)
+    let query = familyId
+      ? supabase.from('log_entries').select(`${columns}, tasks!inner(family_id)`).eq('tasks.family_id', familyId)
+      : supabase.from('log_entries').select(columns).in('task_id', taskIds)
     if (since) query = query.gte('logged_at', since)
     if (before) query = query.lt('logged_at', before)
     if (insertedSince) query = query.gte('inserted_at', insertedSince)

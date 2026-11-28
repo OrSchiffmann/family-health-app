@@ -2,6 +2,7 @@
 
 import { useEffect } from 'react'
 import { useRouter } from 'next/navigation'
+import { clearCache } from '@/lib/cache'
 import { createClient, getCurrentUser } from '@/lib/supabase/client'
 
 export default function PendingApprovalPage() {
@@ -27,6 +28,7 @@ export default function PendingApprovalPage() {
   }, [])
 
   async function handleSignOut() {
+    clearCache()
     await supabase.auth.signOut()
     router.replace('/login')
   }
