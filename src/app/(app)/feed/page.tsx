@@ -7,14 +7,15 @@ import { createClient, getCurrentUser } from '@/lib/supabase/client'
 import TaskCard from '@/components/feed/TaskCard'
 import FilterBar, { type FeedFilters } from '@/components/feed/FilterBar'
 import MemberChip from '@/components/ui/MemberChip'
-import ExecutionModal from '@/components/tasks/ExecutionModal'
+import ExecutionModal, { type ExecutionForm } from '@/components/tasks/ExecutionModal'
+import type { ExecutionResult } from '@/lib/executionSave'
 import type { TaskWithDetails, Member, Category, CadenceProgress, LogEntry, FirstDayOfWeek } from '@/types'
-import { computeProgress, computeDayStreak, getActiveCadence } from '@/lib/progress'
+import { computeProgress, computeDayStreak, computeWeeklyRecap, getActiveCadence } from '@/lib/progress'
 import { fetchLogs, groupByTask } from '@/lib/logs'
 import { getFamilyContext } from '@/lib/familyContext'
 import { readCache, writeCache } from '@/lib/cache'
 import { fetchFamilyBundle } from '@/lib/bundle'
-import Toast from '@/components/ui/Toast'
+import Toast, { type ToastAction } from '@/components/ui/Toast'
 import Confetti from '@/components/ui/Confetti'
 
 function toDateFnsDay(d: FirstDayOfWeek): 0 | 1 | 6 {
@@ -46,7 +47,7 @@ export default function FeedPage() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [firstDayOfWeek, setFirstDayOfWeek] = useState<0 | 1 | 6>(0)
-  const [toast, setToast] = useState<{ message: string; variant: 'success' | 'celebrate' } | null>(null)
+  const [toast, setToast] = useState<{ message: string; variant: 'success' | 'celebrate' | 'error'; action?: ToastAction } | null>(null)
   const [confetti, setConfetti] = useState(false)
   const [dailyExercise, setDailyExercise] = useState<{ name: string; nameEn: string | null; description: string | null; emoji: string } | null>(null)
   const [dailyDismissed, setDailyDismissed] = useState(false)
@@ -54,7 +55,15 @@ export default function FeedPage() {
   const [memberAges, setMemberAges] = useState<{ id: string; months: number | null }[]>([])
   const [reminderSettings, setReminderSettings] = useState<{ enabled: boolean; time: string }>({ enabled: false, time: '18:00' })
   const [weeklyDismissed, setWeeklyDismissed] = useState(false)
-  const preLogProgressRef = useRef<CadenceProgress | null>(null)
+  /** Entries shown before their save finished, by save — a reload keeps
+   *  them on screen until their own save reports back */
+  const pendingLogsRef = useRef(new Map<string, LogEntry[]>())
+  /** Toast to show once the execution modal closes */
+  const pendingToastRef = useRef<'success' | 'celebrate' | null>(null)
+  /** A save that failed in the background, to reopen the modal with */
+  const [retryForm, setRetryForm] = useState<ExecutionForm | null>(null)
+  /** Only the latest load may update the screen */
+  const loadSeqRef = useRef(0)
 
   const [filters, setFilters] = useState<FeedFilters>({
     timeWindow: 'week',
@@ -82,6 +91,7 @@ export default function FeedPage() {
 
   const loadData = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true)
+    const seq = ++loadSeqRef.current
 
     const ctx = await getFamilyContext(supabase)
     if (!ctx) {
@@ -120,6 +130,9 @@ export default function FeedPage() {
       tasksData = results[2].data
       allLogs = results[3]
     }
+    // A newer load started meanwhile (e.g. two saves in a row): let it win,
+    // so an older response can't overwrite newer data
+    if (seq !== loadSeqRef.current) return
 
     if (familyData?.first_day_of_week) {
       setFirstDayOfWeek(toDateFnsDay(familyData.first_day_of_week as FirstDayOfWeek))
@@ -197,6 +210,7 @@ export default function FeedPage() {
     if (expiredIds.length > 0) {
       await supabase.from('tasks').update({ is_archived: true }).in('id', expiredIds)
       enriched.forEach((t) => { if (expiredIds.includes(t.id)) t.isArchived = true })
+      if (seq !== loadSeqRef.current) return
     }
 
     const visibleTasks = enriched.filter((t) => !t.isArchived || filters.showArchived)
@@ -206,7 +220,8 @@ export default function FeedPage() {
     // Same rows as before: only logs of the tasks loaded above
     const taskIdSet = new Set(enriched.map((t) => t.id))
     const feedLogs = allLogs.filter((l) => taskIdSet.has(l.taskId))
-    setLogs(feedLogs)
+    // Saves still in flight stay on screen; only server data is cached
+    setLogs([...feedLogs, ...Array.from(pendingLogsRef.current.values()).flat()])
 
     setLoading(false)
     setRefreshing(false)
@@ -346,31 +361,7 @@ export default function FeedPage() {
     setWeeklyDismissed(true)
   }
 
-  const weeklyRecap = (() => {
-    const lastWeekEnd = subDays(weekStart, 1)
-    const lastWeekStart = startOfWeek(lastWeekEnd, { weekStartsOn: firstDayOfWeek })
-    const prevWeekEnd = subDays(lastWeekStart, 1)
-    const prevWeekStart = startOfWeek(prevWeekEnd, { weekStartsOn: firstDayOfWeek })
-
-    const inRange = (d: Date, start: Date, end: Date) => d >= start && d <= addDays(end, 1)
-    const isDone = (l: LogEntry) => l.completed || (l.durationMinutes ?? 0) > 0 || (l.durationSeconds ?? 0) > 0
-
-    const lastWeekLogs = logs.filter((l) => isDone(l) && inRange(new Date(l.executionTime ?? l.loggedAt), lastWeekStart, lastWeekEnd))
-    const prevWeekLogs = logs.filter((l) => isDone(l) && inRange(new Date(l.executionTime ?? l.loggedAt), prevWeekStart, prevWeekEnd))
-
-    const perMember = members.map((m) => ({
-      member: m,
-      count: lastWeekLogs.filter((l) => l.memberId === m.id).length,
-    })).filter((x) => x.count > 0).sort((a, b) => b.count - a.count)
-
-    return {
-      total: lastWeekLogs.length,
-      delta: lastWeekLogs.length - prevWeekLogs.length,
-      topMember: perMember[0] ?? null,
-      lastWeekStart,
-      lastWeekEnd,
-    }
-  })()
+  const weeklyRecap = computeWeeklyRecap(logs, members, weekStart, firstDayOfWeek)
 
   function getStatusScore(task: TaskWithDetails): 0 | 1 | 2 {
     const p = getProgress(task)
@@ -429,23 +420,57 @@ export default function FeedPage() {
   })()
 
   function handleLog(taskId: string) {
-    const task = filteredTasks.find((t) => t.id === taskId)
-    if (task) preLogProgressRef.current = getProgress(task)
+    setRetryForm(null)
     setLogTaskId(taskId)
   }
 
-  async function handleSaved(taskId: string) {
+  /** The user saved: show the new progress now, save in the background */
+  function handleSubmit(taskId: string, entries: LogEntry[], save: Promise<ExecutionResult>, form: ExecutionForm) {
+    const task = tasks.find((t) => t.id === taskId)
+    const taskLogs = logsByTask.get(taskId) ?? []
+    const pre = task ? computeProgress(task, selectedMember, taskLogs, firstDayOfWeek) : null
+    const post = task ? computeProgress(task, selectedMember, [...taskLogs, ...entries], firstDayOfWeek) : null
+    // Celebrate when this save is what reaches the target
+    pendingToastRef.current = pre && post && post.target > 0 && pre.achieved < pre.target && post.achieved >= post.target
+      ? 'celebrate' : 'success'
+
+    const key = entries[0]?.id ?? String(Date.now())
+    pendingLogsRef.current.set(key, entries)
+    setLogs((prev) => [...prev, ...entries])
+
+    save.then((result) => {
+      pendingLogsRef.current.delete(key)
+      if (!result.ok) {
+        // Take back what didn't save; the reload below brings back any
+        // executions that did reach the server before the failure
+        const ids = new Set(entries.map((e) => e.id))
+        setLogs((prev) => prev.filter((l) => !ids.has(l.id)))
+        const remaining = { ...form, execCount: Math.max(1, form.execCount - result.saved) }
+        setConfetti(false)
+        setToast({
+          message: 'שגיאה בשמירת הביצוע',
+          variant: 'error',
+          action: { label: 'נסה שוב', onClick: () => { setRetryForm(remaining); setLogTaskId(taskId) } },
+        })
+      } else if (result.photoFailed) {
+        setToast({ message: 'הביצוע נשמר, אבל התמונה לא הועלתה', variant: 'error' })
+      }
+      // Quiet reconcile with the server: real ids, no spinner
+      loadData()
+    })
+  }
+
+  function handleModalClose() {
     setLogTaskId(null)
-    await loadData(true)
-    // Check if this save pushed the task to 100%
-    const pre = preLogProgressRef.current
-    if (pre && pre.target > 0 && pre.achieved < pre.target) {
+    setRetryForm(null)
+    const pending = pendingToastRef.current
+    pendingToastRef.current = null
+    if (pending === 'celebrate') {
       setConfetti(true)
       setToast({ message: '🎉 כל הכבוד! המשימה הושלמה!', variant: 'celebrate' })
-    } else {
+    } else if (pending === 'success') {
       setToast({ message: '✓ נרשם!', variant: 'success' })
     }
-    preLogProgressRef.current = null
   }
 
   if (loading) {
@@ -616,6 +641,7 @@ export default function FeedPage() {
         message={toast?.message ?? ''}
         show={!!toast}
         variant={toast?.variant ?? 'success'}
+        action={toast?.action}
         onHide={() => setToast(null)}
       />
       <Confetti trigger={confetti} onDone={() => setConfetti(false)} />
@@ -623,11 +649,14 @@ export default function FeedPage() {
       {/* Execution modal */}
       {logTaskId && (
         <ExecutionModal
+          key={`${logTaskId}${retryForm ? ':retry' : ''}`}
           taskId={logTaskId}
           memberId={selectedMember}
           members={members}
-          onClose={() => setLogTaskId(null)}
-          onSaved={() => handleSaved(logTaskId)}
+          initialForm={retryForm ?? undefined}
+          initialError={retryForm ? 'השמירה הקודמת נכשלה — אפשר לנסות שוב' : undefined}
+          onClose={handleModalClose}
+          onSubmit={(entries, save, form) => handleSubmit(logTaskId, entries, save, form)}
         />
       )}
     </div>

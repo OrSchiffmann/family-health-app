@@ -2,46 +2,73 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { createClient } from '@/lib/supabase/client'
-import type { Member, TaskWithDetails } from '@/types'
+import type { LogEntry, Member, TaskWithDetails } from '@/types'
 import { getActiveCadence } from '@/lib/progress'
+import {
+  buildOptimisticEntries, saveExecution, type ExecutionRequest, type ExecutionResult,
+} from '@/lib/executionSave'
 import CelebrationOverlay from '@/components/ui/CelebrationOverlay'
+
+/** What the user filled in — kept so a failed background save can reopen the
+ *  modal with the same notes, photo and values */
+export interface ExecutionForm {
+  memberId: string
+  completed: boolean
+  notes: string
+  executionTime: string
+  selectedTags: string[]
+  timerMode: boolean
+  manualMinutes: string
+  timerSeconds: number
+  execCount: number
+  photoFile: File | null
+}
 
 interface Props {
   taskId: string
   memberId: string | null
   members: Member[]
   onClose: () => void
-  onSaved: () => void
+  /** Without onSubmit: called after the save finished */
+  onSaved?: () => void
+  /** Optimistic save: called as soon as the user saves, with the entries
+   *  about to be saved and the background save. The modal then closes itself
+   *  (after the celebration overlay, for members who have it) without waiting. */
+  onSubmit?: (entries: LogEntry[], save: Promise<ExecutionResult>, form: ExecutionForm) => void
+  /** Prefill, e.g. to retry a failed save */
+  initialForm?: ExecutionForm
+  initialError?: string
 }
 
 const TIMER_KEY = 'active_timer'
 
 /** Most executions one update can record, for any task */
 const MAX_EXECUTIONS = 100
-/** Executions saved in parallel per round trip */
-const SAVE_BATCH = 10
 
-export default function ExecutionModal({ taskId, memberId, members, onClose, onSaved }: Props) {
+export default function ExecutionModal({
+  taskId, memberId, members, onClose, onSaved, onSubmit, initialForm, initialError,
+}: Props) {
   const supabase = createClient()
   const [task, setTask] = useState<TaskWithDetails | null>(null)
-  const [selectedMemberId, setSelectedMemberId] = useState(memberId ?? '')
-  const [completed, setCompleted] = useState(true)
-  const [notes, setNotes] = useState('')
-  const [executionTime, setExecutionTime] = useState('')
-  const [selectedTags, setSelectedTags] = useState<string[]>([])
-  const [timerMode, setTimerMode] = useState(false)
-  const [manualMinutes, setManualMinutes] = useState('')
-  const [timerSeconds, setTimerSeconds] = useState(0)
+  const [selectedMemberId, setSelectedMemberId] = useState(initialForm?.memberId ?? memberId ?? '')
+  const [completed, setCompleted] = useState(initialForm?.completed ?? true)
+  const [notes, setNotes] = useState(initialForm?.notes ?? '')
+  const [executionTime, setExecutionTime] = useState(initialForm?.executionTime ?? '')
+  const [selectedTags, setSelectedTags] = useState<string[]>(initialForm?.selectedTags ?? [])
+  const [timerMode, setTimerMode] = useState(initialForm?.timerMode ?? false)
+  const [manualMinutes, setManualMinutes] = useState(initialForm?.manualMinutes ?? '')
+  const [timerSeconds, setTimerSeconds] = useState(initialForm?.timerSeconds ?? 0)
   const [timerRunning, setTimerRunning] = useState(false)
-  const [execCount, setExecCount] = useState(1)
+  const [execCount, setExecCount] = useState(initialForm?.execCount ?? 1)
   /** Typed text while the count field is being edited, so it can be cleared */
   const [execCountText, setExecCountText] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(initialError ?? '')
   const [showCelebration, setShowCelebration] = useState(false)
-  const [photoFile, setPhotoFile] = useState<File | null>(null)
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null)
-  const [uploadingPhoto, setUploadingPhoto] = useState(false)
+  const [photoFile, setPhotoFile] = useState<File | null>(initialForm?.photoFile ?? null)
+  const [photoPreview, setPhotoPreview] = useState<string | null>(
+    () => (initialForm?.photoFile ? URL.createObjectURL(initialForm.photoFile) : null),
+  )
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   useEffect(() => {
@@ -139,11 +166,10 @@ export default function ExecutionModal({ taskId, memberId, members, onClose, onS
 
   async function handleSubmit() {
     if (!task || !selectedMemberId) return
-    setSaving(true)
     setError('')
 
     const cadence = getActiveCadence(task.cadenceVersions, new Date())
-    if (!cadence) { setSaving(false); return }
+    if (!cadence) return
 
     const useTimerSeconds = task.taskType === 'duration' && timerMode && timerSeconds > 0
     // Any done/not-done task can record several executions at once, up to
@@ -151,56 +177,48 @@ export default function ExecutionModal({ taskId, memberId, members, onClose, onS
     const times = task.taskType === 'done_not_done' && completed
       ? Math.min(Math.max(1, execCount), MAX_EXECUTIONS)
       : 1
-    const logOne = () => supabase.rpc('log_execution', {
-        p_task_id: taskId,
-        p_member_id: selectedMemberId,
-        p_cadence_version_id: cadence.id,
-        p_completed: task.taskType === 'done_not_done' ? completed : true,
-        p_duration_minutes: task.taskType === 'duration' && !useTimerSeconds ? parseInt(manualMinutes || '0', 10) : null,
-        p_duration_seconds: useTimerSeconds ? timerSeconds : null,
-        p_notes: notes || null,
-        p_execution_time: executionTime || new Date().toISOString(),
-        p_tag_ids: selectedTags,
-      })
-    let saveErr = null
-    // In batches, so 100 executions don't mean 100 sequential round trips
-    for (let done = 0; done < times && !saveErr; done += SAVE_BATCH) {
-      const batch = Array.from({ length: Math.min(SAVE_BATCH, times - done) }, logOne)
-      const results = await Promise.all(batch)
-      saveErr = results.find((r) => r.error)?.error ?? null
+    const member = members.find((m) => m.id === selectedMemberId)
+    // datetime-local has no time zone: read it as local time and send an
+    // absolute time, so the server stores what the user picked
+    const when = executionTime ? new Date(executionTime) : new Date()
+    const req: ExecutionRequest = {
+      taskId,
+      memberId: selectedMemberId,
+      cadenceVersionId: cadence.id,
+      completed: task.taskType === 'done_not_done' ? completed : true,
+      durationMinutes: task.taskType === 'duration' && !useTimerSeconds ? parseInt(manualMinutes || '0', 10) : null,
+      durationSeconds: useTimerSeconds ? timerSeconds : null,
+      notes: notes || null,
+      executionTime: when.toISOString(),
+      tagIds: selectedTags,
+      times,
+      photo: photoFile,
+      photoTitle: `📷 תיעוד ביצוע — ${when.toLocaleString('he-IL', {
+        day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+      })}${member ? ` · ${member.name}` : ''}`,
     }
 
-    if (!saveErr && photoFile) {
-      setUploadingPhoto(true)
-      const ext = photoFile.name.split('.').pop() ?? 'jpg'
-      const path = `${taskId}/${Date.now()}.${ext}`
-      const { error: upErr } = await supabase.storage.from('log-photos').upload(path, photoFile)
-      if (!upErr) {
-        const { data: { publicUrl } } = supabase.storage.from('log-photos').getPublicUrl(path)
-        const member = members.find((m) => m.id === selectedMemberId)
-        const when = new Date(executionTime || Date.now()).toLocaleString('he-IL', {
-          day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
-        })
-        await supabase.from('attachments').insert({
-          task_id: taskId,
-          type: 'image',
-          url: publicUrl,
-          title: `📷 תיעוד ביצוע — ${when}${member ? ` · ${member.name}` : ''}`,
-        })
+    if (onSubmit) {
+      // Optimistic: hand the entries over now, save in the background
+      const form: ExecutionForm = {
+        memberId: selectedMemberId, completed, notes, executionTime, selectedTags,
+        timerMode, manualMinutes, timerSeconds, execCount, photoFile,
       }
-      setUploadingPhoto(false)
+      onSubmit(buildOptimisticEntries(req), saveExecution(supabase, req), form)
+      if (member?.celebrationMode) setShowCelebration(true)
+      else onClose()
+      return
     }
 
+    setSaving(true)
+    const result = await saveExecution(supabase, req)
     setSaving(false)
-    if (saveErr) {
+    if (!result.ok) {
       setError('שגיאה בשמירת הביצוע')
+    } else if (member?.celebrationMode) {
+      setShowCelebration(true)
     } else {
-      const member = members.find((m) => m.id === selectedMemberId)
-      if (member?.celebrationMode) {
-        setShowCelebration(true)
-      } else {
-        onSaved()
-      }
+      onSaved?.()
     }
   }
 
@@ -210,7 +228,7 @@ export default function ExecutionModal({ taskId, memberId, members, onClose, onS
 
   if (showCelebration) {
     const member = members.find((m) => m.id === selectedMemberId)
-    return <CelebrationOverlay memberName={member?.name ?? ''} onDone={onSaved} />
+    return <CelebrationOverlay memberName={member?.name ?? ''} onDone={() => (onSubmit ? onClose() : onSaved?.())} />
   }
 
   return (
@@ -441,10 +459,10 @@ export default function ExecutionModal({ taskId, memberId, members, onClose, onS
         {/* Submit */}
         <button
           onClick={handleSubmit}
-          disabled={saving || uploadingPhoto || (!selectedMemberId)}
+          disabled={saving || !selectedMemberId}
           className="w-full rounded-xl bg-teal-600 text-white py-3.5 font-semibold text-base disabled:opacity-60 active:scale-95 transition-all"
         >
-          {saving || uploadingPhoto ? 'שומר...' : 'שמור ביצוע'}
+          {saving ? 'שומר...' : 'שמור ביצוע'}
         </button>
       </div>
     </div>
