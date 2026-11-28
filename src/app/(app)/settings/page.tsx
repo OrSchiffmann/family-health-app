@@ -3,7 +3,8 @@
 import { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import { clearCache } from '@/lib/cache'
-import { createClient, getCurrentUser } from '@/lib/supabase/client'
+import { createClient } from '@/lib/supabase/client'
+import { getFamilyContext } from '@/lib/familyContext'
 import type { Member, FamilyUser, Tag, Family } from '@/types'
 
 type SettingsTab = 'family' | 'members' | 'users' | 'tags' | 'account'
@@ -67,30 +68,33 @@ export default function SettingsPage() {
 
   useEffect(() => {
     async function load() {
-      const user = await getCurrentUser(supabase)
-      if (!user) return
-
-      const { data: fu } = await supabase
-        .from('family_users').select('*, families(*)').eq('user_id', user.id).limit(1).single()
-      if (!fu) return
-
-      const fid = fu.family_id
+      // Family id is remembered after the first lookup, so every query below
+      // can go out at once instead of in four sequential rounds
+      const ctx = await getFamilyContext(supabase)
+      if (!ctx) return
+      const fid = ctx.familyId
       setFamilyId(fid)
 
-      const { data: profile } = await supabase
-        .from('user_profiles').select('id, display_name, avatar_url').eq('id', user.id).single()
-      if (profile) setCurrentUser({ id: profile.id, displayName: profile.display_name, avatarUrl: profile.avatar_url })
-      setFamily(fu.families as any)
-      setFamilyName(fu.families?.name ?? '')
-      setFirstDay(fu.families?.first_day_of_week ?? 'sunday')
-      setReminderEnabled(fu.families?.reminder_enabled ?? false)
-      setReminderTime((fu.families?.reminder_time ?? '18:00').slice(0, 5))
-
-      const [{ data: membersData }, { data: usersData }, { data: tagsData }] = await Promise.all([
+      const [
+        { data: familyRow }, { data: profile },
+        { data: membersData }, { data: usersData }, { data: tagsData }, { data: catsData },
+      ] = await Promise.all([
+        supabase.from('families').select('*').eq('id', fid).single(),
+        supabase.from('user_profiles').select('id, display_name, avatar_url').eq('id', ctx.userId).single(),
         supabase.from('members').select('*').eq('family_id', fid),
         supabase.from('family_users').select('*, user_profiles(display_name, avatar_url)').eq('family_id', fid),
         supabase.from('tags').select('*').eq('family_id', fid),
+        // Categories of this family's members, without waiting for the member ids
+        supabase.from('categories').select('*, members!inner(family_id)').eq('members.family_id', fid),
       ])
+
+      if (profile) setCurrentUser({ id: profile.id, displayName: profile.display_name, avatarUrl: profile.avatar_url })
+      setFamily(familyRow as any)
+      setFamilyName(familyRow?.name ?? '')
+      setFirstDay(familyRow?.first_day_of_week ?? 'sunday')
+      setReminderEnabled(familyRow?.reminder_enabled ?? false)
+      setReminderTime((familyRow?.reminder_time ?? '18:00').slice(0, 5))
+
       setMembers((membersData ?? []).map((m: any) => ({
         id: m.id, familyId: m.family_id, name: m.name,
         avatarColor: m.avatar_color, avatarUrl: m.avatar_url ?? null,
@@ -109,9 +113,8 @@ export default function SettingsPage() {
 
       if ((membersData ?? []).length > 0) {
         const memberIds = membersData!.map((m: any) => m.id)
-        const { data: catsData } = await supabase
-          .from('categories').select('*').in('member_id', memberIds)
-        setCategories(catsData ?? [])
+        // Drop the join column so rows look exactly as before
+        setCategories((catsData ?? []).map((c: any) => { const row = { ...c }; delete row.members; return row }))
         if (!newCatMemberId && memberIds.length > 0) setNewCatMemberId(memberIds[0])
       }
     }

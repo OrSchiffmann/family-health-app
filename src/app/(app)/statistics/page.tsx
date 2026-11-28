@@ -4,6 +4,7 @@ import { useState, useEffect, useMemo } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { getFamilyContext } from '@/lib/familyContext'
 import { readCache, writeCache } from '@/lib/cache'
+import { fetchFamilyBundle } from '@/lib/bundle'
 import { Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, ComposedChart, Line, Legend } from 'recharts'
 import {
   format, parseISO, eachDayOfInterval,
@@ -161,12 +162,17 @@ export default function StatisticsPage() {
       if (!ctx) return
       const fu = { family_id: ctx.familyId }
 
-      const [{ data: familyData }, { data: membersData }, { data: tasksData }] = await Promise.all([
-        supabase.from('families').select('first_day_of_week').eq('id', fu.family_id).single(),
-        supabase.from('members').select('*').eq('family_id', fu.family_id).eq('is_archived', false),
-        supabase.from('tasks').select('*, categories(*), subcategories(*), cadence_versions(*), tags(*), attachments(*)')
-          .eq('family_id', fu.family_id).eq('is_archived', false),
-      ])
+      const since = subDays(new Date(), HISTORY_DAYS).toISOString()
+      // One call: family, members, tasks and 90 days of logs as per-day counts
+      const bundle = await fetchFamilyBundle(supabase, fu.family_id, since)
+      const [{ data: familyData }, { data: membersData }, { data: tasksData }] = bundle
+        ? [{ data: bundle.family }, { data: bundle.members }, { data: bundle.tasks }]
+        : await Promise.all([
+          supabase.from('families').select('first_day_of_week').eq('id', fu.family_id).single(),
+          supabase.from('members').select('*').eq('family_id', fu.family_id).eq('is_archived', false),
+          supabase.from('tasks').select('*, categories(*), subcategories(*), cadence_versions(*), tags(*), attachments(*)')
+            .eq('family_id', fu.family_id).eq('is_archived', false),
+        ])
 
       const d = familyData?.first_day_of_week
       const fdow: 0 | 1 | 6 = !d ? 0 : d === 'sunday' ? 0 : d === 'monday' ? 1 : 6
@@ -211,10 +217,9 @@ export default function StatisticsPage() {
 
       // Days before the nightly summary cutoff come as per-day counts; only
       // the last ~72 hours are read row by row
-      const logs = await fetchLogsWithSummary(supabase, ids, {
-        since: subDays(new Date(), HISTORY_DAYS).toISOString(),
-        columns: LOG_COLUMNS,
-      })
+      const logs = bundle
+        ? bundle.logs
+        : await fetchLogsWithSummary(supabase, ids, { since, columns: LOG_COLUMNS })
       const timed = logs.map(toTimedLog)
       setAllLogs(timed)
       setLoading(false)

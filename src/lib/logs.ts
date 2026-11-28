@@ -104,8 +104,10 @@ export function groupByTask<T extends { taskId: string }>(logs: T[]): Map<string
 // rebuilt nightly) are read as per-day counts from log_daily_summary instead
 // of row by row. See supabase/migrations/log_daily_summary.sql.
 
-/** [task_id, member_id, logged_day, exec_day, total, completed, heat, done, minutes] */
-type SummaryRow = [string, string, string, string, number, number, number, number, number]
+/** [task_id, member_id, logged_day, exec_day, total, completed, heat, done,
+ *  minutes, progress_minutes?] — progress_minutes only from get_family_bundle */
+export type SummaryRow =
+  [string, string, string, string, number, number, number, number, number, number?]
 
 /** Local noon of a YYYY-MM-DD day — safely inside that day in any nearby zone */
 function noonOf(day: string): string {
@@ -118,7 +120,7 @@ function noonOf(day: string): string {
  *  executions and total minutes, on the same logged/performed days. Notes,
  *  exact times and per-entry durations are not part of the summary. */
 export function expandSummaryRow(row: SummaryRow): LogEntry[] {
-  const [taskId, memberId, loggedDay, execDay, total, completed, heat, done, minutes] = row
+  const [taskId, memberId, loggedDay, execDay, total, completed, heat, done, minutes, progress] = row
   const loggedAt = noonOf(loggedDay)
   const executionTime = execDay === loggedDay ? null : noonOf(execDay)
   const base = (i: number) => ({
@@ -150,6 +152,11 @@ export function expandSummaryRow(row: SummaryRow): LogEntry[] {
   const rest = minutes - minuteRows
   if (rest !== 0 && out.length > 0) {
     out[0] = { ...out[0], durationMinutes: (out[0].durationMinutes ?? 0) + rest }
+  }
+  // Duration progress (seconds when timed, else minutes) — carried whole by
+  // the first entry so the day's total is exact
+  if (progress !== undefined) {
+    for (let k = 0; k < out.length; k++) out[k] = { ...out[k], progressMinutes: k === 0 ? Number(progress) : 0 }
   }
   return out
 }
