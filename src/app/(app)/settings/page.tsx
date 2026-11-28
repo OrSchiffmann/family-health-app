@@ -1,8 +1,9 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
-import { clearCache } from '@/lib/cache'
+import { clearCache, readCache, writeCache } from '@/lib/cache'
+import { loadSettingsSnapshot, SETTINGS_CACHE_KEY, SETTINGS_PERSIST, type SettingsSnapshot } from '@/lib/screenData'
 import { createClient } from '@/lib/supabase/client'
 import { getFamilyContext } from '@/lib/familyContext'
 import type { Member, FamilyUser, Tag, Family } from '@/types'
@@ -66,57 +67,45 @@ export default function SettingsPage() {
   const [inviteLink, setInviteLink] = useState('')
   const [copied, setCopied] = useState(false)
 
-  useEffect(() => {
-    async function load() {
-      // Family id is remembered after the first lookup, so every query below
-      // can go out at once instead of in four sequential rounds
-      const ctx = await getFamilyContext(supabase)
-      if (!ctx) return
-      const fid = ctx.familyId
-      setFamilyId(fid)
+  // The family form is filled from loaded data only until the user edits it,
+  // so a background refresh never overwrites what they're typing
+  const familyFormTouched = useRef(false)
+  const [loaded, setLoaded] = useState(false)
 
-      const [
-        { data: familyRow }, { data: profile },
-        { data: membersData }, { data: usersData }, { data: tagsData }, { data: catsData },
-      ] = await Promise.all([
-        supabase.from('families').select('*').eq('id', fid).single(),
-        supabase.from('user_profiles').select('id, display_name, avatar_url').eq('id', ctx.userId).single(),
-        supabase.from('members').select('*').eq('family_id', fid),
-        supabase.from('family_users').select('*, user_profiles(display_name, avatar_url)').eq('family_id', fid),
-        supabase.from('tags').select('*').eq('family_id', fid),
-        // Categories of this family's members, without waiting for the member ids
-        supabase.from('categories').select('*, members!inner(family_id)').eq('members.family_id', fid),
-      ])
-
-      if (profile) setCurrentUser({ id: profile.id, displayName: profile.display_name, avatarUrl: profile.avatar_url })
-      setFamily(familyRow as any)
+  function apply(snap: SettingsSnapshot) {
+    setFamilyId(snap.familyId)
+    if (snap.currentUser) setCurrentUser(snap.currentUser)
+    const familyRow = snap.family
+    setFamily(familyRow)
+    if (!familyFormTouched.current) {
       setFamilyName(familyRow?.name ?? '')
       setFirstDay(familyRow?.first_day_of_week ?? 'sunday')
       setReminderEnabled(familyRow?.reminder_enabled ?? false)
       setReminderTime((familyRow?.reminder_time ?? '18:00').slice(0, 5))
+    }
+    setMembers(snap.members)
+    setUsers(snap.users.filter((u: any) => u.is_approved !== false))
+    setPendingUsers(snap.users.filter((u: any) => u.is_approved === false))
+    setTags(snap.tags)
+    if (snap.members.length > 0) {
+      setCategories(snap.categories)
+      setNewCatMemberId((prev) => prev || snap.members[0].id)
+    }
+    setLoaded(true)
+  }
 
-      setMembers((membersData ?? []).map((m: any) => ({
-        id: m.id, familyId: m.family_id, name: m.name,
-        avatarColor: m.avatar_color, avatarUrl: m.avatar_url ?? null,
-        isArchived: m.is_archived, createdAt: m.created_at,
-        celebrationMode: m.celebration_mode ?? false,
-      })))
-      const allUsers = (usersData ?? []).map((u: any) => ({
-        ...u,
-        displayName: u.user_profiles?.display_name ?? u.user_id,
-        email: '',
-        joinedAt: u.joined_at,
-      }))
-      setUsers(allUsers.filter((u: any) => u.is_approved !== false))
-      setPendingUsers(allUsers.filter((u: any) => u.is_approved === false))
-      setTags(tagsData ?? [])
+  useEffect(() => {
+    // Show what this screen last loaded (or what was preloaded after the
+    // home screen) right away, then refresh it
+    const cached = readCache<SettingsSnapshot>(SETTINGS_CACHE_KEY)
+    if (cached) apply(cached)
 
-      if ((membersData ?? []).length > 0) {
-        const memberIds = membersData!.map((m: any) => m.id)
-        // Drop the join column so rows look exactly as before
-        setCategories((catsData ?? []).map((c: any) => { const row = { ...c }; delete row.members; return row }))
-        if (!newCatMemberId && memberIds.length > 0) setNewCatMemberId(memberIds[0])
-      }
+    async function load() {
+      // Family id is remembered after the first lookup, so every query can
+      // go out at once instead of in four sequential rounds
+      const ctx = await getFamilyContext(supabase)
+      if (!ctx) return
+      apply(await loadSettingsSnapshot(supabase, ctx))
     }
     load()
 
@@ -127,6 +116,15 @@ export default function SettingsPage() {
     }
   }, [])
 
+  // Keep the cached snapshot in step with what the screen shows — after a
+  // refresh and after every save — so the next visit starts from it
+  useEffect(() => {
+    if (!loaded) return
+    writeCache(SETTINGS_CACHE_KEY, {
+      familyId, family, currentUser, members, users: [...users, ...pendingUsers], tags, categories,
+    } satisfies SettingsSnapshot, undefined, SETTINGS_PERSIST)
+  }, [loaded, familyId, family, currentUser, members, users, pendingUsers, tags, categories])
+
   async function saveFamily() {
     setSaving(true)
     await supabase.from('families').update({
@@ -135,6 +133,10 @@ export default function SettingsPage() {
       reminder_enabled: reminderEnabled,
       reminder_time: reminderTime,
     }).eq('id', familyId)
+    setFamily((prev: any) => prev ? {
+      ...prev, name: familyName, first_day_of_week: firstDay,
+      reminder_enabled: reminderEnabled, reminder_time: reminderTime,
+    } : prev)
     setSaving(false)
   }
 
@@ -327,7 +329,7 @@ export default function SettingsPage() {
               <input
                 type="text"
                 value={familyName}
-                onChange={(e) => setFamilyName(e.target.value)}
+                onChange={(e) => { familyFormTouched.current = true; setFamilyName(e.target.value) }}
                 className="w-full rounded-xl border border-gray-200 px-4 py-3 text-base outline-none focus:ring-2 focus:ring-teal-500"
               />
             </div>
@@ -339,7 +341,7 @@ export default function SettingsPage() {
                   { value: 'monday', label: 'שני' },
                   { value: 'saturday', label: 'שבת' },
                 ].map(({ value, label }) => (
-                  <button key={value} onClick={() => setFirstDay(value as any)}
+                  <button key={value} onClick={() => { familyFormTouched.current = true; setFirstDay(value as any) }}
                     className={`flex-1 rounded-xl py-2.5 text-sm font-medium border transition-all ${
                       firstDay === value ? 'bg-teal-600 border-teal-600 text-white' : 'border-gray-200 text-gray-600'
                     }`}>
@@ -355,7 +357,7 @@ export default function SettingsPage() {
                   <p className="text-xs text-gray-400 mt-0.5">הודעה כשיש משימות שלא הושלמו</p>
                 </div>
                 <button
-                  onClick={() => setReminderEnabled((v) => !v)}
+                  onClick={() => { familyFormTouched.current = true; setReminderEnabled((v) => !v) }}
                   className="relative h-7 w-12 rounded-full transition-colors shrink-0"
                   style={{ backgroundColor: reminderEnabled ? '#0AB5B5' : '#D1D5DB' }}
                 >
@@ -371,7 +373,7 @@ export default function SettingsPage() {
                     <input
                       type="time"
                       value={reminderTime}
-                      onChange={(e) => setReminderTime(e.target.value)}
+                      onChange={(e) => { familyFormTouched.current = true; setReminderTime(e.target.value) }}
                       className="w-full rounded-xl border border-gray-200 px-4 py-2.5 text-base outline-none focus:ring-2 focus:ring-teal-500"
                     />
                   </div>

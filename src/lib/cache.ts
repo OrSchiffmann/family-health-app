@@ -17,6 +17,9 @@ const LAST_USER_KEY = 'fh-last-user'
 const VERSION = 1
 
 const memory = new Map<string, unknown>()
+/** Counts writes per key, so a slow background load can tell whether newer
+ *  data was written while it was in flight */
+const writes = new Map<string, number>()
 
 function storageKey(key: string, userId: string) {
   return `${PREFIX}v${VERSION}:${userId}:${key}`
@@ -63,6 +66,7 @@ export function writeCache(key: string, value: unknown, userId: string | null = 
   if (!userId) return
   const k = storageKey(key, userId)
   memory.set(k, value)
+  writes.set(k, (writes.get(k) ?? 0) + 1)
   if (!persist) return
   try {
     localStorage.setItem(k, JSON.stringify(value))
@@ -72,8 +76,17 @@ export function writeCache(key: string, value: unknown, userId: string | null = 
   }
 }
 
+/** How many times `key` has been written this app session. A background
+ *  loader records it before fetching and only stores its result if nothing
+ *  newer (e.g. a screen's own refresh after a save) was written meanwhile. */
+export function cacheWriteCount(key: string, userId: string | null = lastUserId()): number {
+  if (!userId) return 0
+  return writes.get(storageKey(key, userId)) ?? 0
+}
+
 export function clearCache() {
   memory.clear()
+  writes.clear()
   try {
     const keys: string[] = []
     for (let i = 0; i < localStorage.length; i++) {

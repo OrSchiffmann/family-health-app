@@ -14,6 +14,7 @@ import { computeProgress, computeDayStreak, computeWeeklyRecap, getActiveCadence
 import { fetchLogs, groupByTask } from '@/lib/logs'
 import { getFamilyContext } from '@/lib/familyContext'
 import { readCache, writeCache } from '@/lib/cache'
+import { schedulePreload } from '@/lib/preload'
 import { fetchFamilyBundle } from '@/lib/bundle'
 import Toast, { type ToastAction } from '@/components/ui/Toast'
 import Confetti from '@/components/ui/Confetti'
@@ -225,6 +226,9 @@ export default function FeedPage() {
 
     setLoading(false)
     setRefreshing(false)
+    // Once per app session, when idle: warm the cache for the other main
+    // screens so their first visit renders straight away
+    schedulePreload(supabase)
 
     if (!filters.showArchived) {
       const firstDay = familyData?.first_day_of_week

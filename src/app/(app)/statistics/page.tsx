@@ -4,7 +4,10 @@ import { useState, useEffect, useMemo } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { getFamilyContext } from '@/lib/familyContext'
 import { readCache, writeCache } from '@/lib/cache'
-import { fetchFamilyBundle } from '@/lib/bundle'
+import {
+  loadStatisticsSnapshot, STATS_CACHE_KEY, STATS_PERSIST, HISTORY_DAYS, dayKey,
+  type StatsSnapshot, type TimedLog,
+} from '@/lib/screenData'
 import { Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, ComposedChart, Line, Legend } from 'recharts'
 import {
   format, parseISO, eachDayOfInterval,
@@ -16,7 +19,7 @@ import {
 import { he } from 'date-fns/locale'
 import type { Member, Category, TaskWithDetails, LogEntry } from '@/types'
 import { getActiveCadence } from '@/lib/progress'
-import { fetchLogsWithSummary, mapLogRow, groupByTask } from '@/lib/logs'
+import { mapLogRow, groupByTask } from '@/lib/logs'
 import MemberChip from '@/components/ui/MemberChip'
 
 type Tab = 'summary' | 'consistency' | 'categories' | 'weekday' | 'task'
@@ -25,8 +28,6 @@ const DOW_LONG = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמיש�
 const DOW_SHORT = ['א', 'ב', 'ג', 'ד', 'ה', 'ו', 'ש']
 /** How many past occurrences of the chosen weekday to chart */
 const DOW_OCCURRENCES = 8
-/** Matches the 90-day window allLogs is fetched with */
-const HISTORY_DAYS = 90
 type PeriodMode = 'day' | 'week' | 'month'
 type Range = '7d' | '30d' | '3m'
 
@@ -61,33 +62,6 @@ function periodLabel(mode: PeriodMode, offset: number, fdow: 0 | 1 | 6 = 0): str
   return format(start, 'MMMM yyyy', { locale: he })
 }
 
-/** A log with its timestamps parsed once up front. Parsing ISO strings inside
- *  every filter was the bulk of this page's work — tens of thousands of
- *  `new Date()` calls per render on a phone. */
-type TimedLog = LogEntry & {
-  /** loggedAt, epoch ms */
-  at: number
-  /** Local calendar day of loggedAt */
-  loggedDay: string
-  /** Local calendar day the task was actually performed */
-  execDay: string
-}
-
-/** Local-calendar day key — equivalent to date-fns isSameDay */
-function dayKey(d: Date) {
-  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
-}
-
-function toTimedLog(l: LogEntry): TimedLog {
-  const logged = new Date(l.loggedAt)
-  return {
-    ...l,
-    at: logged.getTime(),
-    loggedDay: dayKey(logged),
-    execDay: l.executionTime ? dayKey(new Date(l.executionTime)) : dayKey(logged),
-  }
-}
-
 const isDoneLog = (l: LogEntry) =>
   l.completed || (l.durationMinutes ?? 0) > 0 || (l.durationSeconds ?? 0) > 0
 
@@ -108,20 +82,6 @@ function groupByDay(logs: LogEntry[]) {
   }
   return map
 }
-
-/** Columns the statistics view reads — notes and other fields are only needed
- *  on the task tab, which runs its own query */
-/** What the screen last loaded, kept in memory so coming back is instant */
-interface StatsSnapshot {
-  members: Member[]
-  categories: Category[]
-  tasks: TaskWithDetails[]
-  allLogs: TimedLog[]
-  firstDayOfWeek: 0 | 1 | 6
-}
-const STATS_CACHE_KEY = 'statistics'
-
-const LOG_COLUMNS = 'id, task_id, member_id, logged_at, execution_time, completed, duration_minutes, duration_seconds'
 
 export default function StatisticsPage() {
   const supabase = createClient()
@@ -145,9 +105,7 @@ export default function StatisticsPage() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    // Show what this screen last loaded right away, then refresh it
-    const snap = readCache<StatsSnapshot>(STATS_CACHE_KEY)
-    if (snap) {
+    function apply(snap: StatsSnapshot) {
       setMembers(snap.members)
       setCategories(snap.categories)
       setTasks(snap.tasks)
@@ -156,77 +114,18 @@ export default function StatisticsPage() {
       setLoading(false)
     }
 
+    // Show what this screen last loaded (or what was preloaded after the
+    // home screen) right away, then refresh it
+    const cached = readCache<StatsSnapshot>(STATS_CACHE_KEY)
+    if (cached) apply(cached)
+
     async function load() {
       // Family id is remembered after the first lookup — no round trip per screen
       const ctx = await getFamilyContext(supabase)
       if (!ctx) return
-      const fu = { family_id: ctx.familyId }
-
-      const since = subDays(new Date(), HISTORY_DAYS).toISOString()
-      // One call: family, members, tasks and 90 days of logs as per-day counts
-      const bundle = await fetchFamilyBundle(supabase, fu.family_id, since)
-      const [{ data: familyData }, { data: membersData }, { data: tasksData }] = bundle
-        ? [{ data: bundle.family }, { data: bundle.members }, { data: bundle.tasks }]
-        : await Promise.all([
-          supabase.from('families').select('first_day_of_week').eq('id', fu.family_id).single(),
-          supabase.from('members').select('*').eq('family_id', fu.family_id).eq('is_archived', false),
-          supabase.from('tasks').select('*, categories(*), subcategories(*), cadence_versions(*), tags(*), attachments(*)')
-            .eq('family_id', fu.family_id).eq('is_archived', false),
-        ])
-
-      const d = familyData?.first_day_of_week
-      const fdow: 0 | 1 | 6 = !d ? 0 : d === 'sunday' ? 0 : d === 'monday' ? 1 : 6
-      if (d) setFirstDayOfWeek(fdow)
-
-      const memberList: Member[] = (membersData ?? []).map((m: any) => ({
-        id: m.id, familyId: m.family_id, name: m.name,
-        avatarColor: m.avatar_color, avatarUrl: m.avatar_url ?? null,
-        isArchived: m.is_archived, createdAt: m.created_at, celebrationMode: m.celebration_mode ?? false,
-      }))
-      setMembers(memberList)
-
-      const cats: Category[] = []
-      const enriched: TaskWithDetails[] = (tasksData ?? []).map((t: any) => {
-        if (t.categories && !cats.find((c: Category) => c.id === t.categories.id)) {
-          cats.push({
-            id: t.categories.id, memberId: t.categories.member_id,
-            name: t.categories.name, color: t.categories.color,
-            isDefault: t.categories.is_default, sortOrder: t.categories.sort_order,
-            subcategories: [],
-          })
-        }
-        return {
-          ...t,
-          assignedMembers: t.assigned_members, categoryId: t.category_id,
-          subcategoryId: t.subcategory_id, taskType: t.task_type,
-          endDate: t.end_date, isArchived: t.is_archived,
-          createdAt: t.created_at, createdBy: t.created_by,
-          category: t.categories, subcategory: t.subcategories,
-          cadenceVersions: (t.cadence_versions ?? []).map((v: any) => ({
-            id: v.id, taskId: v.task_id, effectiveFrom: v.effective_from,
-            targetCount: v.target_count, targetMinutes: v.target_minutes, per: v.per,
-            timesPerDay: v.times_per_day ?? null,
-            createdAt: v.created_at ?? null,
-          })),
-          mediaAttachments: t.attachments,
-        }
-      })
-      setCategories(cats)
-      setTasks(enriched)
-      const ids = enriched.map((t) => t.id)
-
-      // Days before the nightly summary cutoff come as per-day counts; only
-      // the last ~72 hours are read row by row
-      const logs = bundle
-        ? bundle.logs
-        : await fetchLogsWithSummary(supabase, ids, { since, columns: LOG_COLUMNS })
-      const timed = logs.map(toTimedLog)
-      setAllLogs(timed)
-      setLoading(false)
-      // Memory only: 90 days of logs isn't worth localStorage space
-      writeCache(STATS_CACHE_KEY, {
-        members: memberList, categories: cats, tasks: enriched, allLogs: timed, firstDayOfWeek: fdow,
-      } satisfies StatsSnapshot, undefined, false)
+      const snap = await loadStatisticsSnapshot(supabase, ctx)
+      apply(snap)
+      writeCache(STATS_CACHE_KEY, snap, ctx.userId, STATS_PERSIST)
     }
     load()
   }, [])
