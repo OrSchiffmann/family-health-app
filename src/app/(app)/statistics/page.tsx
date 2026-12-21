@@ -100,6 +100,8 @@ export default function StatisticsPage() {
   const [taskLogs, setTaskLogs] = useState<LogEntry[]>([])
   const [range, setRange] = useState<Range>('30d')
   const [selectedDow, setSelectedDow] = useState<number>(getDay(new Date()))
+  /** Optional single-task filter for the weekday tab ('' = all tasks) */
+  const [weekdayTaskId, setWeekdayTaskId] = useState<string>('')
   const [compareA, setCompareA] = useState(format(new Date(), 'yyyy-MM-dd'))
   const [compareB, setCompareB] = useState(format(subDays(new Date(), 7), 'yyyy-MM-dd'))
   const [loading, setLoading] = useState(true)
@@ -237,12 +239,17 @@ export default function StatisticsPage() {
   const executionsByDay = useMemo(() => {
     const map = new Map<string, number>()
     if (tab !== 'weekday') return map
+    // A task picked in the weekday tab only counts if it is still within the
+    // member/category selection
+    const taskFilter = weekdayTaskId && filteredTasks.some((t) => t.id === weekdayTaskId)
+      ? weekdayTaskId : null
     for (const l of scopedLogs) {
       if (!isDoneLog(l)) continue
+      if (taskFilter && l.taskId !== taskFilter) continue
       map.set(l.execDay, (map.get(l.execDay) ?? 0) + 1)
     }
     return map
-  }, [tab, scopedLogs])
+  }, [tab, scopedLogs, weekdayTaskId, filteredTasks])
   const executionsOn = (day: Date) => executionsByDay.get(dayKey(day)) ?? 0
 
   const historyDays = useMemo(
@@ -502,7 +509,7 @@ export default function StatisticsPage() {
               </div>
 
               {/* Category chips */}
-              {visibleCategories.length > 0 && tab === 'categories' && (
+              {visibleCategories.length > 0 && (tab === 'categories' || tab === 'weekday') && (
                 <div className="flex flex-wrap gap-1.5 mt-1.5">
                   {visibleCategories.map((cat) => (
                     <button key={cat.id} onClick={() => toggleCategory(cat.id)}
@@ -759,6 +766,18 @@ export default function StatisticsPage() {
         {/* ── WEEKDAY TAB ── */}
         {tab === 'weekday' && (
           <>
+            {/* Optional: narrow every chart below to a single task */}
+            <div>
+              <label className="block text-xs font-medium text-gray-500 mb-1">משימה</label>
+              <select
+                value={filteredTasks.some((t) => t.id === weekdayTaskId) ? weekdayTaskId : ''}
+                onChange={(e) => setWeekdayTaskId(e.target.value)}
+                className="w-full rounded-xl border border-gray-200 px-4 py-2.5 text-sm bg-white outline-none focus:ring-2 focus:ring-teal-500">
+                <option value="">כל המשימות</option>
+                {filteredTasks.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+              </select>
+            </div>
+
             <p className="text-xs text-gray-400 text-center">
               מבוסס על {HISTORY_DAYS} הימים האחרונים
             </p>
